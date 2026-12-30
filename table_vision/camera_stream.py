@@ -6,7 +6,9 @@ from threading import Thread, Event, Condition
 
 
 CAMERA_RTSP = "rtsp://127.0.0.1:8554/pocket3"
-TIMEOUT_MS = 5000
+TIMEOUT_MS = 3000
+MAX_RETRY = 5
+RETRY_INTERVAL = 1.0
 
 
 @dataclass
@@ -63,7 +65,8 @@ class CameraStream:
                 return thread is None or self._thread is not thread or self._stop_event.is_set()
 
             if not self._condition.wait_for(
-                lambda: self.sequence > sequence or self._error is not None or stopped(),
+                lambda: (self.latest_frame is not None and self.sequence > sequence)
+                or self._error is not None or stopped(),
                 timeout=timeout,
             ):
                 raise TimeoutError("Timed out waiting for a new camera frame")
@@ -72,6 +75,13 @@ class CameraStream:
             if self._error is not None:
                 raise self._error
             frame = self.latest_frame
+        return CameraFrame(frame.image.copy(), frame.sequence, frame.decoded_at)
+
+    def preview_frame(self) -> CameraFrame:
+        with self._condition:
+            frame = self.latest_frame
+        if frame is None:
+            raise RuntimeError("Unable to read the latest frame")
         return CameraFrame(frame.image.copy(), frame.sequence, frame.decoded_at)
 
     def is_failed(self) -> bool:
@@ -83,38 +93,48 @@ class CameraStream:
             return self._thread is not None and self._thread.is_alive()
 
     def _capture_loop(self):
-        """Captures the single-last frame from the camera. Called in Thread"""
-        cap = None
-        try:
-            cap = cv2.VideoCapture()
-            if not cap.open(
-                self.camera_url,
-                apiPreference=cv2.CAP_FFMPEG,
-                params=[
-                    cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, TIMEOUT_MS,
-                    cv2.CAP_PROP_READ_TIMEOUT_MSEC, TIMEOUT_MS,
-                ]
-            ):
-                raise ConnectionError("Could not open camera stream")
-            while not self._stop_event.is_set():
-                ret, frame = cap.read()
-                if not ret:
-                    raise TimeoutError("Camera frame read failed")
+        """Keep the latest frame and retry consecutive camera failures."""
+        retries = 0
+        while not self._stop_event.is_set():
+            cap = None
+            try:
+                cap = cv2.VideoCapture()
+                if not cap.open(
+                    self.camera_url,
+                    apiPreference=cv2.CAP_FFMPEG,
+                    params=[
+                        cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, TIMEOUT_MS,
+                        cv2.CAP_PROP_READ_TIMEOUT_MSEC, TIMEOUT_MS,
+                    ]
+                ):
+                    raise ConnectionError("Could not open camera stream")
+                while not self._stop_event.is_set():
+                    ret, frame = cap.read()
+                    if not ret:
+                        raise TimeoutError("Camera frame read failed")
 
+                    retries = 0
+                    with self._condition:
+                        if self._stop_event.is_set():
+                            break
+                        self.latest_frame = CameraFrame(
+                            frame, self.sequence, _now()
+                        )
+                        self.sequence += 1
+                        self._condition.notify_all()
+            except Exception as e:
                 with self._condition:
-                    if self._stop_event.is_set():
-                        break
-                    self.latest_frame = CameraFrame(
-                        frame, self.sequence, _now()
-                    )
-                    self.sequence += 1
-                    self._condition.notify_all()
-        except Exception as e:
-            with self._condition:
-                if not self._stop_event.is_set():
                     self.latest_frame = None
-                    self._error = e
-                    self._condition.notify_all()
-        finally:
-            if cap is not None:
-                cap.release()
+                    if self._stop_event.is_set():
+                        return
+                    if retries >= MAX_RETRY or not isinstance(e, (OSError, cv2.error)):
+                        self._error = e
+                        self._condition.notify_all()
+                        return
+                retries += 1
+            finally:
+                if cap is not None:
+                    cap.release()
+
+            if self._stop_event.wait(RETRY_INTERVAL):
+                return

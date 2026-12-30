@@ -46,6 +46,7 @@ class CameraStreamTest(unittest.TestCase):
         frame.image[:] = 0
         self.assertTrue(image.all())
 
+    @patch("table_vision.camera_stream.MAX_RETRY", 0)
     def test_disconnect_invalidates_cached_frame(self):
         self.stream.start()
         self.assertTrue(self.reading.wait(1))
@@ -57,6 +58,7 @@ class CameraStreamTest(unittest.TestCase):
             self.stream.get_frame(timeout=0)
         self.cap.release.assert_called_once()
 
+    @patch("table_vision.camera_stream.MAX_RETRY", 0)
     def test_open_exception_survives_fast_start_and_restart(self):
         self.cap.open.side_effect = OSError("open failed")
         self.stream.start()
@@ -83,3 +85,55 @@ class CameraStreamTest(unittest.TestCase):
             stopper.join(timeout=1)
         self.assertFalse(self.stream.is_running())
         self.assertFalse(self.stream.is_failed())
+
+    @patch("table_vision.camera_stream.RETRY_INTERVAL", 0)
+    def test_reopen_after_disconnect(self):
+        read = self.cap.read.side_effect
+
+        self.cap.read.side_effect = lambda: (False, None) if self.cap.open.call_count == 1 else read()
+        self.stream.start()
+        self.assertTrue(self.reading.wait(1))
+        self.assertEqual(self.cap.open.call_count, 2)
+        self.assertEqual(self.cap.release.call_count, 1)
+        self.publish(7)
+        self.assertEqual(self.stream.latest_frame.image[0, 0, 0], 7)
+
+    @patch("table_vision.camera_stream.RETRY_INTERVAL", 0)
+    def test_retry_exhaustion(self):
+        self.cap.open.return_value = False
+        self.stream.start()
+        self.stream._thread.join(1)
+        self.assertEqual(self.cap.open.call_count, 6)
+        self.assertEqual(self.cap.release.call_count, 6)
+        with self.assertRaises(ConnectionError):
+            self.stream.get_frame(timeout=0)
+
+    @patch("table_vision.camera_stream.MAX_RETRY", 1)
+    @patch("table_vision.camera_stream.RETRY_INTERVAL", 0)
+    def test_success_resets_retry_budget(self):
+        self.cap.open.side_effect = [False, True, False]
+        self.cap.read.side_effect = [(True, np.zeros((2, 2, 3))), (False, None)]
+        self.stream.start()
+        self.stream._thread.join(1)
+        self.assertEqual(self.cap.open.call_count, 3)
+        self.assertTrue(self.stream.is_failed())
+        self.assertIsNone(self.stream.latest_frame)
+
+    @patch("table_vision.camera_stream.RETRY_INTERVAL", 2)
+    def test_stop_interrupts_retry_wait(self):
+        self.cap.open.return_value = False
+        waiting = Event()
+        wait = self.stream._stop_event.wait
+
+        def signal_wait(timeout):
+            waiting.set()
+            return wait(timeout)
+
+        with patch.object(self.stream._stop_event, "wait", signal_wait):
+            self.stream.start()
+            self.assertTrue(waiting.wait(1))
+            stopper = Thread(target=self.stream.stop)
+            stopper.start()
+            stopper.join(1)
+            self.assertFalse(stopper.is_alive())
+            self.assertFalse(self.stream.is_failed())
