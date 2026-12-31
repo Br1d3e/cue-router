@@ -8,6 +8,7 @@ videos/
 models/
 mpv/
 table_vision/tests
+table_vision/scripts
 cue_router/local_scripts/
 table_vision/datasets/roboflow*
 table_vision/datasets/dataset_*/

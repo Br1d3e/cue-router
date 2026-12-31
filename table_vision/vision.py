@@ -142,6 +142,7 @@ class TableLayout:
     unresolved_balls_info: dict[str, tuple[float, float]] = field(default_factory=dict)
 
     orientation: list[str] | str | None = None
+    outside_table: tuple[str, ...] = ()
 
     def __repr__(self):
         return (
@@ -760,7 +761,7 @@ class TableVision:
         img_balls_pos = self._ball_pos_with_offset(image_state, alpha=self.ball_offset_alpha)
         ball_pos_cv = np.asarray(img_balls_pos, dtype=float).reshape(-1, 1, 2)
 
-        mapped = cv2.perspectiveTransform(ball_pos_cv, H).reshape(-1, 2)
+        mapped = cv2.perspectiveTransform(ball_pos_cv, H).reshape(-1, 2) if len(ball_pos_cv) else img_balls_pos
 
         if not image_state.unresolved_balls:
             mapped_unresolved = None
@@ -802,6 +803,17 @@ class TableVision:
 
         balls_info = {}
         ball_ids = set()
+        # Record raw projections before correct_ball_pos clamps them to the rails.
+        outside = []
+        for detections, points in ((img_balls, mapped_balls), (image_state.unresolved_balls, mapped_unresolved)):
+            if points is None:
+                continue
+            if not np.isfinite(points).all():
+                raise ValueError("Invalid ball projection")
+            for ball, (x, y) in zip(detections, points):
+                if not (0 < x < W and 0 < y < L):
+                    outside.append(BALL_CLASS_TO_ID[ball.class_id])
+
         mapped_balls = self.correct_ball_pos(mapped_balls)
         for i, pos in enumerate(mapped_balls):
             cls = ball_classes[i]
@@ -811,7 +823,7 @@ class TableVision:
         unused_ball_ids = set(BALL_CLASS_TO_ID.values()) - ball_ids
 
         if not image_state.unresolved_balls or mapped_unresolved is None:
-            return TableLayout(image_state, balls_info, ball_ids, unused_ball_ids)
+            return TableLayout(image_state, balls_info, ball_ids, unused_ball_ids, outside_table=tuple(outside))
 
         unresolved_classes = [ball.class_id for ball in image_state.unresolved_balls]
         unresolved_balls_info = {}
@@ -820,7 +832,8 @@ class TableVision:
             ball_id = BALL_CLASS_TO_ID[cls]
             unresolved_balls_info[ball_id] = tuple(pos)
 
-        return TableLayout(image_state, balls_info, ball_ids, unused_ball_ids, unresolved_balls_info)
+        return TableLayout(image_state, balls_info, ball_ids, unused_ball_ids, unresolved_balls_info,
+                           outside_table=tuple(outside))
 
     def correct_ball_pos(self, mapped_balls: np.ndarray, threshold=0.1, table_length=L, table_width=W,
                          r=R, epsilon=0.005):

@@ -82,6 +82,8 @@ app.add_static_files(
 )
 
 vision = None
+H = None    # Confirmed camera homography stored in server process memory
+calibrated_size = None
 camera = CameraStream()
 
 
@@ -438,6 +440,9 @@ def page():
         "pending_corner": None,
         "selected_ball": None,
         "finish_manual_label": None,
+        "recalibrate": None,
+        "camera_H": None,
+        "calibration_source": None,
         "cached_shots": {},
         "legal_target_balls": [str(i) for i in range(1, 8)],
         "cached_plans": {},
@@ -448,7 +453,7 @@ def page():
     def reset():
         state["review_background"] = None
         for name in ("captured_image", "layout", "mode", "selection", "pending_corner", "selected_ball",
-                     "finish_manual_label"):
+                     "finish_manual_label", "recalibrate", "camera_H"):
             state[name] = None
         for name in ("balls_screen", "unresolved_balls_screen", "pocket_rects", "cached_shots", "cached_plans"):
             state[name] = {}
@@ -459,6 +464,7 @@ def page():
         render_controls.refresh()
 
     async def next_stage(stage: Stage, next_state_func=None):
+        global H, calibrated_size
         stage = deepcopy(stage)
         if stage in [Stage.CAPTURE, Stage.MANUAL_POCKETS]:
             stage = Stage.REVIEW
@@ -466,9 +472,14 @@ def page():
             if "cue" not in state["balls_screen"].keys():
                 ui.notify("[⚠ Warning] No cue ball selected. Designate a cue ball to continue.")
                 return
-            state["unresolved_balls_screen"] = None
+            if state["camera_H"] is not None:
+                H = state["camera_H"].copy()
+                calibrated_size = state["captured_image"].size
+                state["camera_H"] = None
+
             # for ball_id, pos in state["layout"].unresolved_balls_info.items():
             #     state["layout"].balls_info["ball_id"] = pos
+            state["unresolved_balls_screen"].clear()
             state["layout"].unresolved_balls_info.clear()
             table.set_content(render_svg(state["layout"]))
             stage = Stage.SELECT
@@ -551,60 +562,68 @@ def page():
         except (OSError, RuntimeError, cv2.error) as e:
             ui.notify(f"Capture failed: {str(e)}")
         else:
-            await post_capture(frame.image, vision)
+            await post_capture(frame.image, from_camera=True)
 
-    async def post_capture(image: np.ndarray, vision: TableVision):
+    async def post_capture(image: np.ndarray, *, from_camera=False):
+        global H, calibrated_size
+        # Share YOLO, but keep the frozen image and candidate fit local to this capture.
+        detector = copy(vision)
+        image_state = detector.predict_state(image)
         state["captured_image"] = Image.fromarray(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
-        state["pocket_rects"].clear()
+        state["camera_H"] = None
         state["pending_corner"] = None
-        try:
-            state["layout"] = vision.predict_layout(image=image, preview=False)
-            cache_review_background(vision)
+        state["pocket_rects"] = {i: p.xyxy for i, p in enumerate(image_state.pockets)}
+
+        async def review(layout, source):
+            state["layout"] = layout
+            state["calibration_source"] = source
+            state["camera_H"] = detector.H if from_camera and layout.balls_info and not layout.outside_table else None
+            cache_review_background(detector)
             cache_balls()
-            state["stage"] = await next_stage(state["stage"])
-            table.set_content(render_svg(state["layout"]))
-        except RuntimeError as e:
-            if str(e) == "NOT_ENOUGH_POCKETS":
-                ui.notify("Automatic pocket calibration requires ≥ 5 pockets. Label the pockets or retake an image.")
-            elif str(e) == "POCKET_IDENTITIES_NOT_FOUND":
-                ui.notify(
-                    "Could not determine pocket identities for homography calibration. Correct the pocket labels or retake an image.")
-            image_state = vision.image_state
+            table.set_content(render_svg(layout))
+            await next_stage(Stage.CAPTURE)
+
+        async def manual_pockets():
+            global H, calibrated_size
+            if from_camera:
+                H = calibrated_size = None
+            state["camera_H"] = None
             state["stage"] = Stage.MANUAL_POCKETS
-            state_msg.set_text(f"Stage: {state["stage"]}")
-            for i, detection in enumerate(image_state.pockets):
-                x1, y1, x2, y2 = detection.xyxy
-                state["pocket_rects"][i] = detection.xyxy
-
-            async def on_finish():
-                detections = []
-                for i, new_pos in state["pocket_rects"].items():
-                    detections.append(Detection(
-                        id=i,
-                        class_id=11,
-                        class_name="pocket",
-                        xyxy=new_pos,
-                        confidence=1,
-                    ))
-                new_image_state = deepcopy(image_state)
-                new_image_state.pockets = detections
-                try:
-                    state["layout"] = vision.predict_layout(image_state=new_image_state)
-                    cache_review_background(vision)
-                    state["stage"] = await next_stage(state["stage"])
-                    ui.notify("Layout generation successful.")
-                    table.set_content(render_svg(state["layout"]))
-                    cache_balls()
-                    return
-                except RuntimeError as e:
-                    ui.notify("Retry")
-                    state["stage"] = Stage.MANUAL_POCKETS
-
-            if state["stage"] != Stage.MANUAL_POCKETS:
-                return
-
-            state["finish_manual_label"] = on_finish
+            state_msg.set_text(f"Stage: {state['stage']}")
+            state["pending_corner"] = None
             await render_controls.refresh()
+
+        async def fit():
+            corrected = copy(image_state)
+            corrected.pockets = [
+                Detection(i, 11, "pocket", xyxy, 1)
+                for i, xyxy in state["pocket_rects"].items()
+            ]
+            try:
+                detector.calibrate_pocket_homography(corrected)
+                layout = detector.transform_table_homography(corrected)
+            except (RuntimeError, ValueError):
+                ui.notify("Could not fit the table. Mark five or six pockets or retake the image.")
+                await manual_pockets()
+                return
+            await review(layout, "New pocket fit")
+
+        state["finish_manual_label"] = fit
+        state["recalibrate"] = manual_pockets
+        if from_camera and calibrated_size != state["captured_image"].size:
+            H = calibrated_size = None
+        if from_camera and H is not None:
+            try:
+                detector.set_homography(H)
+                layout = detector.transform_table_homography(image_state)
+            except ValueError:
+                layout = None
+            if layout is not None and not layout.outside_table:
+                await review(layout, "Saved camera calibration")
+                return
+            H = calibrated_size = None
+            ui.notify("Saved calibration failed. Fitting pockets again.")
+        await fit()
 
     async def on_upload(e):
         image_bytes = await e.file.read()
@@ -617,10 +636,7 @@ def page():
             ui.notify("Could not decode the uploaded image.")
             return
 
-        # Share the loaded model, but calibrate each photo independently.
-        photo_vision = copy(vision)
-        photo_vision.H = None
-        await post_capture(image, photo_vision)
+        await post_capture(image)
 
     async def open_position_editor(mode, ball_id, source=None):
         layout = state["layout"]
@@ -1057,7 +1073,13 @@ def page():
             ui.button("Finish manual label", on_click=state["finish_manual_label"])
             ui.button("Back", on_click=lambda: prev_stage(state["stage"]))
         elif state["stage"] == Stage.REVIEW:
+            if state["layout"].outside_table:
+                balls = ", ".join(state["layout"].outside_table)
+                ui.label(f"Projected outside the table: {balls}. Check these balls or recalibrate. "
+                         "This fit won't be saved.").classes("text-negative")
+            ui.label(f"{state['calibration_source']}. Check table orientation and ball positions before confirming.")
             with ui.row().classes("review-tools"):
+                ui.button("Recalibrate", on_click=state["recalibrate"])
                 ui.button("Add", icon="add", on_click=lambda: choose_position_ball("Add"))
                 ui.button("Move", icon="open_with", on_click=lambda: choose_position_ball("Move"))
             captured_image = ui.interactive_image(
@@ -1067,7 +1089,7 @@ def page():
             ui.label("Choose a CueRouter mode:")
             ui.toggle(["Executor", "Planner"], value="Executor",
                       on_change=lambda e: update_state_value("mode", e.value))
-            ui.button("Next", on_click=lambda f: next_stage(state["stage"], next_state_func=select))
+            ui.button("Confirm layout", on_click=lambda f: next_stage(state["stage"], next_state_func=select))
             ui.button("Back", on_click=lambda: prev_stage(state["stage"]))
         elif state["stage"] == Stage.SELECT and state["mode"] == "Executor":
             ui.toggle(
