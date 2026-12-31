@@ -2,7 +2,7 @@ import asyncio
 import base64
 import inspect
 import json
-from copy import deepcopy
+from copy import copy, deepcopy
 from datetime import datetime
 
 import cv2
@@ -16,6 +16,7 @@ from dataclasses import dataclass
 import pooltool as pt
 from pooltool.ani.constants import model_dir
 import subprocess
+from fastapi.responses import StreamingResponse
 
 from cue_router.executor.action import ShotAction
 from cue_router.core.request import SearchRequest, RouteType
@@ -28,6 +29,7 @@ from cue_router.executor.shot_evaluation import ShotEvaluation
 from cue_router.ui.table_view import show_heatmap_target
 
 from table_vision.vision import TableVision, TableLayout, Detection
+from table_vision.camera_stream import CameraStream
 from cue_router.core.table import ChineseTableSpecs
 from cue_router.core.geometry import HeatmapTarget, LineSegment, Rect, PositionTarget
 from web.renderer import render_frames
@@ -79,8 +81,74 @@ app.add_static_files(
     str(model_dir / "hud" / "english"),
 )
 
+vision = None
+camera = CameraStream()
+
+
+def startup():
+    global vision
+    vision = TableVision(model_path=MODEL_PATH)
+    camera.start()
+
+
+app.on_startup(startup)
+app.on_shutdown(camera.stop)
+
+
+@dataclass
+class CameraPreviewOption:
+    width: int = 360
+    height: int = 640
+    fps: int = 20
+
+
+async def mjpeg_generator(option: CameraPreviewOption, cam: CameraStream | None = None):
+    if cam is None:
+        cam = CameraStream()
+        cam.start()
+    width, height = option.width, option.height
+    fps = option.fps
+    wait = 1 / fps
+    prev_seq = -1
+
+    def encode_preview(image):
+        img = cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
+        return cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 80])
+
+    while True:
+        await asyncio.sleep(wait)
+        frame = cam.preview_frame()
+        if frame is None or frame.sequence <= prev_seq:
+            continue
+
+        prev_seq = frame.sequence
+        ok, encoded = await asyncio.to_thread(encode_preview, frame.image)
+
+        if not ok:
+            continue
+
+        jpeg = encoded.tobytes()
+        yield (
+                b"--frame\r\n"
+                b"Content-Type: image/jpeg\r\n"
+                + f"Content-Length: {len(jpeg)}\r\n\r\n".encode()
+                + jpeg
+                + b"\r\n"
+        )
+
+
+@app.get("/camera/preview")
+async def camera_preview():
+    return StreamingResponse(
+        mjpeg_generator(CameraPreviewOption(), camera),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+        headers={"Cache-Control": "no-store"}
+    )
+
+
 class Stage(Enum):
     UPLOAD = auto()
+    CAPTURE = auto()
     MANUAL_POCKETS = auto()
     REVIEW = auto()
     SELECT = auto()
@@ -113,6 +181,7 @@ class CachedShot:
     output_dir: Path | str = None
     video_path: Path | str = None
 
+
 @dataclass
 class CachedPlan:
     id: int
@@ -120,6 +189,7 @@ class CachedPlan:
     output_dir: Path | str = None
     image_path: Path | str = None
     video_path: Path | str = None
+
 
 SEARCH_CONFIG = SearchConfig(
     display_k=5,
@@ -248,19 +318,6 @@ def resolve_screen_pos(x, y, balls_screen: dict[str, tuple[int, int]],
     }
 
 
-def render_rect(img, x1, y1, x2, y2):
-    x1, x2 = sorted([x1, x2])
-    y1, y2 = sorted([y1, y2])
-    rect = (
-        f'<rect x="{x1}" y="{y1}" '
-        f'width="{x2 - x1}" height="{y2 - y1}" '
-        f'fill="none" stroke="red" stroke-width="6" />'
-    )
-
-    img.content += rect
-    return img
-
-
 def redraw_regions(content, regions, pending_corner=None, region_type: type[PositionTarget] = Rect):
     """Draw rectangle or line annotations using image/screen coordinates."""
     parts = []
@@ -306,6 +363,7 @@ def executor_search(search_request: SearchRequest):
     searcher = PolicySearch(search_request)
     return searcher.search(search_config=SEARCH_CONFIG)
 
+
 def render_video(output_dir):
     subprocess.run(
         [
@@ -322,9 +380,11 @@ def render_video(output_dir):
     )
     return output_dir / "shot.mp4"
 
+
 def render_plan_video(shot: pt.System, output_dir: Path):
     render_frames(shot, output_dir=output_dir)
     return render_video(output_dir)
+
 
 def create_shot(layout: PlannerLayout | ExecutorLayout):
     cue = pt.Cue(cue_ball_id="cue")
@@ -332,6 +392,7 @@ def create_shot(layout: PlannerLayout | ExecutorLayout):
     shot = pt.System(table=chinese_table, balls=layout.get_balls(), cue=cue)
     shot.set_ballset(ChineseTableSpecs.ball_set)
     return shot
+
 
 def two_ply_planner_search(layout: PlannerLayout, legal_target_balls: list[str]):
     two_ply_planner = TwoPlySearch(PLANNER_CONFIG, TWO_PLY_CONFIG)
@@ -341,6 +402,7 @@ def two_ply_planner_search(layout: PlannerLayout, legal_target_balls: list[str])
         layout,
         legal_target_balls
     )
+
 
 @ui.page("/")
 def page():
@@ -370,7 +432,7 @@ def page():
         "mode": "Executor",
         "balls_screen": {},
         "unresolved_balls_screen": {},
-        "stage": Stage.UPLOAD,
+        "stage": Stage.CAPTURE,
         "selection": None,
         "pocket_rects": {},
         "pending_corner": None,
@@ -385,11 +447,12 @@ def page():
 
     def reset():
         state["review_background"] = None
-        for name in ("captured_image", "layout", "mode", "selection", "pending_corner", "selected_ball", "finish_manual_label"):
+        for name in ("captured_image", "layout", "mode", "selection", "pending_corner", "selected_ball",
+                     "finish_manual_label"):
             state[name] = None
         for name in ("balls_screen", "unresolved_balls_screen", "pocket_rects", "cached_shots", "cached_plans"):
             state[name] = {}
-        state["stage"] = Stage.UPLOAD
+        state["stage"] = Stage.CAPTURE
         state_msg.set_text(f"Stage: {state["stage"]}")
         caption_msg.set_text("")
         table.set_content("")
@@ -397,7 +460,7 @@ def page():
 
     async def next_stage(stage: Stage, next_state_func=None):
         stage = deepcopy(stage)
-        if stage in [Stage.UPLOAD, Stage.MANUAL_POCKETS]:
+        if stage in [Stage.CAPTURE, Stage.MANUAL_POCKETS]:
             stage = Stage.REVIEW
         elif stage == Stage.REVIEW:
             if "cue" not in state["balls_screen"].keys():
@@ -434,7 +497,7 @@ def page():
 
     async def prev_stage(stage: Stage):
         if stage in [Stage.MANUAL_POCKETS, Stage.REVIEW]:
-            stage = stage.UPLOAD
+            stage = stage.CAPTURE
             ball_selector.set_content("")
             table.set_content("")
         elif stage == Stage.SELECT:
@@ -482,21 +545,20 @@ def page():
         _, encoded = cv2.imencode(".jpg", warped)
         state["review_background"] = "data:image/jpeg;base64," + base64.b64encode(encoded).decode("ascii")
 
-    async def on_upload(e):
-        image_bytes = await e.file.read()
-        image = cv2.imdecode(
-            np.frombuffer(image_bytes, dtype=np.uint8),
-            cv2.IMREAD_COLOR
-        )
-        vision = TableVision(image, model_path=MODEL_PATH)
-
-        image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-        state["captured_image"] = Image.fromarray(image)
-        captured_image.set_source(state["captured_image"])
-        state["stage"] = Stage.UPLOAD
-
+    async def on_capture():
         try:
-            state["layout"] = vision.predict_layout(preview=False)
+            frame = await run.io_bound(camera.get_frame, timeout=2.0)
+        except (OSError, RuntimeError, cv2.error) as e:
+            ui.notify(f"Capture failed: {str(e)}")
+        else:
+            await post_capture(frame.image, vision)
+
+    async def post_capture(image: np.ndarray, vision: TableVision):
+        state["captured_image"] = Image.fromarray(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
+        state["pocket_rects"].clear()
+        state["pending_corner"] = None
+        try:
+            state["layout"] = vision.predict_layout(image=image, preview=False)
             cache_review_background(vision)
             cache_balls()
             state["stage"] = await next_stage(state["stage"])
@@ -512,7 +574,6 @@ def page():
             state_msg.set_text(f"Stage: {state["stage"]}")
             for i, detection in enumerate(image_state.pockets):
                 x1, y1, x2, y2 = detection.xyxy
-                render_rect(captured_image, x1, y1, x2, y2)
                 state["pocket_rects"][i] = detection.xyxy
 
             async def on_finish():
@@ -545,10 +606,21 @@ def page():
             state["finish_manual_label"] = on_finish
             await render_controls.refresh()
 
-    ui.upload(
-        on_upload=on_upload,
-        auto_upload=True,
-    ).props("accept=image/*")
+    async def on_upload(e):
+        image_bytes = await e.file.read()
+        image = cv2.imdecode(
+            np.frombuffer(image_bytes, dtype=np.uint8),
+            cv2.IMREAD_COLOR
+        )
+
+        if image is None:
+            ui.notify("Could not decode the uploaded image.")
+            return
+
+        # Share the loaded model, but calibrate each photo independently.
+        photo_vision = copy(vision)
+        photo_vision.H = None
+        await post_capture(image, photo_vision)
 
     async def open_position_editor(mode, ball_id, source=None):
         layout = state["layout"]
@@ -564,7 +636,8 @@ def page():
         else:
             scene = render_svg(layout)
         # The editor must outlive the identity picker that opens it.
-        with ui.context.client.content, ui.dialog().props("persistent") as dialog, ui.column().classes("bg-white rounded p-4 position-panel gap-3"):
+        with ui.context.client.content, ui.dialog().props("persistent") as dialog, ui.column().classes(
+                "bg-white rounded p-4 position-panel gap-3"):
             ui.label(f'{mode} {"cue ball" if ball_id == "cue" else "ball " + ball_id}').classes("text-lg")
             viewport = ui.html(
                 f'<div class="position-viewport"><svg xmlns="http://www.w3.org/2000/svg">{scene}</svg>'
@@ -573,11 +646,15 @@ def page():
             ).classes("w-full")
             host = f"document.getElementById('c{viewport.id}').positionEditor"
             with ui.row().classes("w-full justify-center"):
-                ui.button(icon="remove", on_click=lambda: ui.run_javascript(f"{host}.zoom(0.8)")).props('aria-label="Zoom out"')
-                ui.button(icon="add", on_click=lambda: ui.run_javascript(f"{host}.zoom(1.25)")).props('aria-label="Zoom in"')
+                ui.button(icon="remove", on_click=lambda: ui.run_javascript(f"{host}.zoom(0.8)")).props(
+                    'aria-label="Zoom out"')
+                ui.button(icon="add", on_click=lambda: ui.run_javascript(f"{host}.zoom(1.25)")).props(
+                    'aria-label="Zoom in"')
+
             async def close():
                 await ui.run_javascript(f"{host}?.dispose()")
                 dialog.close()
+
             async def confirm():
                 point = await ui.run_javascript(f"return {host}.point()")
                 try:
@@ -589,6 +666,7 @@ def page():
                 table.set_content(render_svg(layout))
                 ball_selector.set_content("")
                 await close()
+
             with ui.row().classes("w-full justify-end"):
                 ui.button("Cancel", on_click=close).props("flat")
                 confirm_button = ui.button("Confirm position", on_click=confirm)
@@ -615,6 +693,7 @@ def page():
                     async def choose(identity=identity, source=source):
                         picker.close()
                         await open_position_editor(mode, identity, source)
+
                     button = ui.button("Cue" if identity == "cue" else identity, on_click=choose)
                     if mode == "Add" and (identity in layout.balls_info or identity in layout.unresolved_balls_info):
                         button.disable()
@@ -632,13 +711,17 @@ def page():
                     def assign(identity=identity):
                         assign_ball("select-" + identity)
                         picker.close()
+
                     ui.button("Cue" if identity == "cue" else identity, on_click=assign)
+
             async def move():
                 picker.close()
                 await open_position_editor("Move", res["id"], source)
+
             with ui.row():
                 ui.button("Move", icon="open_with", on_click=move)
-                ui.button(icon="delete", on_click=lambda: (assign_ball("delete-ball"), picker.close())).props('aria-label="Delete ball"')
+                ui.button(icon="delete", on_click=lambda: (assign_ball("delete-ball"), picker.close())).props(
+                    'aria-label="Delete ball"')
                 ui.button("Cancel", on_click=picker.close).props("flat")
         picker.on("hide", picker.delete)
         picker.open()
@@ -922,7 +1005,7 @@ def page():
         # ui.label(f"Impact: ({a:+.3f}, {b:+.3f})")
         label.set_text(f"Impact: ({a:+.3f}, {b:+.3f})")
 
-    def draw_cue_speed_diagram(content, label, V0: float, max_V0: float=6.0):
+    def draw_cue_speed_diagram(content, label, V0: float, max_V0: float = 6.0):
         width = 4
         parts = [
             f'<rect width="{500 + 2 * width}" height="{100 + 2 * width}" fill="grey" stroke="black" stroke-width="{width}" />',
@@ -946,15 +1029,25 @@ def page():
     ).classes("w-full max-w-2xl")
     ball_selector = table.add_layer()
 
+    captured_image = None
+
     @ui.refreshable
     def render_controls():
-        global captured_image
-        global table
-        global ball_selector
-        if state["stage"] == Stage.UPLOAD:
-            captured_image = ui.interactive_image(
-                on_mouse=on_image_click,
-            ).classes("max-w-2xl")
+        nonlocal captured_image
+        table.set_visibility(state["stage"] not in (Stage.CAPTURE, Stage.MANUAL_POCKETS))
+        if state["stage"] == Stage.CAPTURE:
+            with ui.column().style("width: min(100%, 640px)"):
+                ui.html(
+                    '<img src="/camera/preview" alt="Live camera preview" '
+                    'style="display:block; width:100%; max-height:45dvh; object-fit:contain;">',
+                    sanitize=False,
+                ).classes("w-full")
+                ui.button("Capture", on_click=on_capture).classes("w-full")
+                ui.label("Or upload an image")
+                ui.upload(
+                    on_upload=on_upload,
+                    auto_upload=True,
+                ).props("accept=image/*").classes("w-full")
         elif state["stage"] == Stage.MANUAL_POCKETS:
             captured_image = ui.interactive_image(
                 source=state["captured_image"],
@@ -1127,11 +1220,13 @@ def page():
 
                         cached_plan = state["cached_plans"].get(idx)
                         if cached_plan is None:
-                            output_dir = Path(__file__).parent / "frames" / f"{datetime.now():%Y%m%d_%H%M%S_%f}-plan-{idx}"
+                            output_dir = Path(
+                                __file__).parent / "frames" / f"{datetime.now():%Y%m%d_%H%M%S_%f}-plan-{idx}"
                             output_dir.mkdir(parents=True, exist_ok=True)
                             image_path = None
                             if isinstance(plan.position_target, HeatmapTarget):
-                                fig, ax = show_heatmap_target(plan.position_target, layout=state["planner_layout"], show=False, target_region_thres=0.0)
+                                fig, ax = show_heatmap_target(plan.position_target, layout=state["planner_layout"],
+                                                              show=False, target_region_thres=0.0)
                                 ax.invert_xaxis()
                                 ax.invert_yaxis()
                                 image_path = output_dir / "heatmap.png"
@@ -1143,7 +1238,8 @@ def page():
                             state["cached_plans"][idx] = cached_plan
 
                         position_map.set_visibility(cached_plan.image_path is not None)
-                        heatmap_label.set_text("Position heatmap" if cached_plan.image_path else "No position heatmap for this option.")
+                        heatmap_label.set_text(
+                            "Position heatmap" if cached_plan.image_path else "No position heatmap for this option.")
                         if cached_plan.image_path is not None:
                             position_map.set_source(cached_plan.image_path)
 

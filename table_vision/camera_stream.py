@@ -77,11 +77,11 @@ class CameraStream:
             frame = self.latest_frame
         return CameraFrame(frame.image.copy(), frame.sequence, frame.decoded_at)
 
-    def preview_frame(self) -> CameraFrame:
+    def preview_frame(self) -> CameraFrame | None:
         with self._condition:
             frame = self.latest_frame
         if frame is None:
-            raise RuntimeError("Unable to read the latest frame")
+            return None
         return CameraFrame(frame.image.copy(), frame.sequence, frame.decoded_at)
 
     def is_failed(self) -> bool:

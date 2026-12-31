@@ -15,6 +15,7 @@ dataset_exp*/
 init_dataset/
 fix/
 batch*/
+table_vision/mediamtx.yaml
 
 # IDEA
 .idea/
@@ -29,3 +30,6 @@ __pycache__/
 # OS files
 .DS_Store
 Thumbs.db
+
+auto.crt
+auto.key
